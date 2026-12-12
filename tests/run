@@ -1,0 +1,487 @@
+#!/bin/bash
+# vms test suite. Runs vms.sh with real QEMU, each test in its own
+# temporary HOME. Test VMs use TCG, no firmware file and no disk to boot,
+# so no KVM, guest OS or network is needed. Requires qemu-img and
+# qemu-system-x86_64. Tests that need passt or socat are skipped without
+# them.
+#
+# usage: tests/run [TEST...], e.g. tests/run t_start_args
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+vms="$root/vms.sh"
+tmp=$(realpath "$(mktemp -d)")
+trap 'rm -rf "$tmp"' EXIT
+
+for cmd in qemu-img qemu-system-x86_64; do
+    command -v "$cmd" >/dev/null || { printf "tests/run: %s is required\n" "$cmd" >&2; exit 1; }
+done
+
+# [vm] keys of every test VM: light, and no KVM, BIOS path or host port
+base_vm=$'accel=tcg\ncpu=max\nram=128M\nsmp=1\nbios=\nports='
+
+#
+# helpers for tests
+#
+
+fail() {
+    printf "    %s\n" "$*" >&2
+    return 1
+}
+
+# skip REASON: end the test as skipped
+skip() {
+    printf "    skipped: %s\n" "$*" >&2
+    exit 77
+}
+
+# run ARGS...: run vms, setting out, err and rc
+run() {
+    out=$("$vms" "$@" 2>"$T/err") && rc=0 || rc=$?
+    err=$(<"$T/err")
+}
+
+expect_ok() {
+    [ "$rc" = 0 ] || fail "exit $rc, stderr: $err"
+}
+
+# expect_fail [TEXT]: the last run failed, with TEXT in stderr if given
+expect_fail() {
+    [ "$rc" != 0 ] || fail "expected a failure, got exit 0, stdout: $out"
+    [ $# = 0 ] || has "$err" "$1"
+}
+
+# has STRING TEXT: STRING contains TEXT
+has() {
+    [[ $1 == *"$2"* ]] || fail "expected '$2' in: $1"
+}
+
+# lacks STRING TEXT: STRING does not contain TEXT
+lacks() {
+    [[ $1 != *"$2"* ]] || fail "unexpected '$2' in: $1"
+}
+
+# qemu_args NAME: the command line of VM NAME's running QEMU, on one line
+qemu_args() {
+    local pid args
+    pid=$(<"$HOME/vms/$1/pid")
+    mapfile -d '' -t args <"/proc/$pid/cmdline"
+    printf "%s" "${args[*]}"
+}
+
+# set_key NAME KEY VALUE: set KEY in the config of VM NAME
+set_key() {
+    local file="$HOME/vms/$1/config" line text="" done=""
+    while IFS= read -r line; do
+        if [[ $line == "$2="* ]]; then
+            text+="$2=$3"$'\n'
+            done=1
+        else
+            text+="$line"$'\n'
+        fi
+    done <"$file"
+    [ -n "$done" ] || text+="$2=$3"$'\n'
+    printf "%s" "$text" >"$file"
+}
+
+# global_config [GLOBAL [VM [TOP]]]: write the global config with GLOBAL
+# lines under [global], base_vm and VM lines under [vm], and TOP lines
+# before any section
+global_config() {
+    mkdir -p "$HOME/vms"
+    printf "%s\n[global]\n%s\n\n[vm]\n%s\n%s\n" "${3:-}" "${1:-}" "$base_vm" "${2:-}" >"$HOME/vms/config"
+}
+
+# new_vm NAME: create VM NAME
+new_vm() {
+    run create "$1" 1G
+    expect_ok
+}
+
+#
+# create
+#
+
+t_create() {
+    new_vm a
+    has "$out" "Created a"
+    [ -f "$HOME/vms/a/image.img" ] || fail "no image"
+    has "$(<"$HOME/vms/a/config")" "image_format=raw"
+    has "$(qemu-img info "$HOME/vms/a/image.img")" "virtual size: 1 GiB"
+}
+
+t_create_qemu_img_args() {
+    run create a 1G -f qcow2 -o cluster_size=65536
+    expect_ok
+    has "$(<"$HOME/vms/a/config")" "image_format=qcow2"
+    has "$(qemu-img info "$HOME/vms/a/image.img")" "cluster_size: 65536"
+}
+
+t_create_exists() {
+    new_vm a
+    run create a 1G
+    expect_fail "already exists"
+}
+
+t_create_invalid_name() {
+    local name
+    for name in -x . .. a/b "a b" ""; do
+        run create "$name" 1G
+        expect_fail "invalid VM name"
+    done
+}
+
+t_create_missing_args() {
+    run create a
+    expect_fail
+    [ ! -d "$HOME/vms/a" ] || fail "VM created"
+}
+
+t_create_global_vm_section() {
+    global_config "" "ram=256M"
+    new_vm a
+    has "$(<"$HOME/vms/a/config")" "ram=256M"
+}
+
+t_create_global_vm_unknown() {
+    global_config "" "bogus=1"
+    run create a 1G
+    expect_fail "unknown field in [vm]"
+    [ ! -d "$HOME/vms/a" ] || fail "VM created"
+}
+
+t_global_warnings() {
+    global_config "bogus=2" "" "stray=1"
+    run list
+    expect_ok
+    has "$err" "unknown field 'bogus'"
+    has "$err" "'stray' is outside"
+}
+
+#
+# start and boot
+#
+
+t_start_args() {
+    new_vm a
+    set_key a ports "47022:22 47080:80"
+    run start a
+    expect_ok
+    local args vp="$HOME/vms/a"
+    args=$(qemu_args a)
+    has "$args" "-pidfile $vp/pid"
+    has "$args" "-name a"
+    has "$args" "-drive file=$vp/image.img,format=raw"
+    has "$args" "-nic user,hostfwd=tcp:127.0.0.1:47022-:22,hostfwd=tcp:127.0.0.1:47080-:80"
+    has "$args" "-monitor unix:$vp/monitor.sock,server,nowait"
+    has "$args" "-serial chardev:vms-serial0"
+    has "$args" "-daemonize"
+    lacks "$args" "-bios"
+    [ -S "$vp/monitor.sock" ] || fail "no monitor socket"
+    [ -f "$vp/serial.log" ] || fail "no serial log"
+}
+
+t_start_extra_args() {
+    new_vm a
+    set_key a drive_opts if=virtio
+    run start a -snapshot
+    expect_ok
+    has "$(qemu_args a)" "format=raw,if=virtio"
+    has "$(qemu_args a)" "-snapshot"
+}
+
+t_start_port_ranges() {
+    new_vm a
+    set_key a ports "47200-47201:3000-3001 047022:22"
+    set_key a ports_addr ""
+    run start a
+    expect_ok
+    has "$(qemu_args a)" "-nic user,hostfwd=tcp::47200-:3000,hostfwd=tcp::47201-:3001,hostfwd=tcp::47022-:22"
+}
+
+t_start_bad_ports() {
+    new_vm a
+    local p
+    for p in "1:2:3|wrong port" "a:b|wrong port" "1-2:3|both sides" "2-1:4-3|end before start" "1-2:3-5|mismatch"; do
+        set_key a ports "${p%|*}"
+        run start a
+        expect_fail "${p#*|}"
+    done
+}
+
+t_start_passt() {
+    command -v passt >/dev/null || skip "passt is not installed"
+    local backend found=""
+    while read -r backend; do
+        [ "$backend" != passt ] || found=1
+    done < <(qemu-system-x86_64 -netdev help 2>/dev/null)
+    [ -n "$found" ] || skip "this QEMU has no passt netdev"
+    new_vm a
+    set_key a nic passt
+    set_key a ports "47022:22 47080:80"
+    run start a
+    expect_ok
+    has "$(qemu_args a)" "-nic passt,tcp-ports=127.0.0.1/47022:22,tcp-ports=47080:80"
+}
+
+t_start_netdev_and_entries() {
+    new_vm a
+    set_key a nic ""
+    set_key a netdev user,id=n0
+    set_key a ports 47022:22
+    set_key a objects rng-random,id=rng0,filename=/dev/urandom
+    set_key a devices "virtio-rng-pci,rng=rng0 virtio-net-pci,netdev=n0"
+    run start a
+    expect_ok
+    local args
+    args=$(qemu_args a)
+    lacks "$args" "-nic"
+    has "$args" "-netdev user,id=n0,hostfwd=tcp:127.0.0.1:47022-:22"
+    [[ $args == *"-object rng-random"*"-device virtio-rng-pci,rng=rng0 -device virtio-net-pci,netdev=n0"* ]] ||
+        fail "objects not before devices: $args"
+}
+
+t_start_errors() {
+    new_vm a
+    set_key a arch none
+    run start a
+    expect_fail "qemu-system-none is not installed"
+    set_key a arch x86_64
+    set_key a image_format ""
+    run start a
+    expect_fail "image_format is not set"
+    set_key a image_format raw
+    rm "$HOME/vms/a/image.img"
+    run start a
+    expect_fail "not exist"
+    run start nosuch
+    expect_fail "not exist"
+}
+
+t_boot() {
+    new_vm a
+    truncate -s 1M "$T/x.iso"
+    run boot a "$T/x.iso"
+    expect_ok
+    has "$err" "attach a console"
+    has "$(qemu_args a)" "-cdrom $T/x.iso"
+    run stop -f a
+    run boot a "$T/missing.iso"
+    expect_fail
+}
+
+#
+# running VMs
+#
+
+t_running() {
+    new_vm a
+    run start a
+    expect_ok
+    run status a
+    expect_ok
+    has "$out" "running (PID"
+    run list
+    has "$out" " - a RUNNING"
+    run start a
+    expect_fail "already running"
+    run stop -f a
+    expect_ok
+    run status a
+    [ "$rc" = 1 ] || fail "status exit $rc, want 1"
+    has "$out" "stopped"
+    [ ! -f "$HOME/vms/a/pid" ] || fail "pid file left"
+}
+
+t_stop_timeout() {
+    command -v socat >/dev/null || skip "socat is not installed"
+    # no guest OS answers the power-off, so stop kills QEMU after the timeout
+    global_config "stop_timeout=1"
+    new_vm a
+    run start a
+    expect_ok
+    run stop a
+    expect_ok
+    has "$err" "killing 'a'"
+    run status a
+    has "$out" "stopped"
+}
+
+t_stop_errors() {
+    new_vm a
+    run stop -f a
+    expect_fail "not running"
+    global_config "stop_timeout=x"
+    run stop a
+    expect_fail "stop_timeout must be"
+}
+
+#
+# other commands
+#
+
+t_clone() {
+    new_vm a
+    run clone a b
+    expect_ok
+    has "$(qemu-img info "$HOME/vms/b/image.img")" "virtual size: 1 GiB"
+    [ -f "$HOME/vms/b/config" ] || fail "no config"
+    run clone a b
+    expect_fail "already exists"
+    run clone nosuch c
+    expect_fail "does not exist"
+    run start a
+    expect_ok
+    run clone a c
+    expect_fail "stop 'a'"
+}
+
+t_list_and_ports() {
+    new_vm a
+    new_vm b
+    set_key a ports "10022:22 8080:80"
+    set_key b ports 2222:22
+    run list
+    expect_ok
+    has "$out" " - a"
+    has "$out" " - b"
+    run ports
+    expect_ok
+    has "$out" "10022:22 8080:80"
+    has "$out" "2222:22"
+}
+
+t_log() {
+    new_vm a
+    run log a
+    expect_fail "no serial log"
+    printf "one\ntwo\n" >"$HOME/vms/a/serial.log"
+    run log a -n 1
+    expect_ok
+    [ "$out" = two ] || fail "log: $out"
+}
+
+t_edit() {
+    new_vm a
+    export EDITOR=cat
+    run edit a
+    expect_ok
+    has "$out" "image=image.img"
+    run edit
+    has "$out" "[global]"
+}
+
+t_commands() {
+    run help
+    expect_ok
+    has "$out" "Usage: vms"
+    run
+    has "$out" "Usage: vms"
+    run version
+    expect_ok
+    run nosuch
+    expect_fail "not found"
+}
+
+#
+# sandboxes
+#
+
+t_sandbox() {
+    new_vm a
+    run lock a
+    expect_ok
+    has "$(<"$HOME/vms/a/config")" "role=base"
+    if [ "$(id -u)" != 0 ]; then
+        [ ! -w "$HOME/vms/a/image.img" ] || fail "base image writable"
+    fi
+    run start a
+    expect_fail "is a base"
+    run sandbox add a s1
+    expect_ok
+    has "$(qemu-img info "$HOME/vms/s1/image.img")" "backing file: ../a/image.img"
+    local conf
+    conf=$(<"$HOME/vms/s1/config")
+    has "$conf" "role=sandbox"
+    has "$conf" "base=a"
+    has "$conf" "image_format=qcow2"
+    run start s1
+    expect_ok
+    run sandbox list
+    has "$out" "s1"
+    has "$out" "base: a"
+    has "$out" "RUNNING"
+    run list
+    has "$out" "a [base]"
+    has "$out" "s1 [sandbox of a]"
+    run sandbox rm s1
+    expect_fail "stop 's1'"
+    run stop -f s1
+    run unlock a
+    expect_fail "still has sandboxes"
+    run sandbox rm a
+    expect_fail "not a sandbox"
+    run sandbox rm s1
+    expect_ok
+    [ ! -d "$HOME/vms/s1" ] || fail "sandbox not removed"
+    run unlock a
+    expect_ok
+    [ -w "$HOME/vms/a/image.img" ] || fail "image still read-only"
+}
+
+t_sandbox_clone_resets_role() {
+    new_vm a
+    run lock a
+    run sandbox add a s1
+    run clone s1 c
+    expect_ok
+    has "$(<"$HOME/vms/c/config")" $'role=\n'
+    has "$(<"$HOME/vms/c/config")" $'base=\n'
+}
+
+#
+# runner
+#
+
+# stop_vms: kill the QEMU of every VM of the current test
+stop_vms() {
+    local pid_file pid i
+    for pid_file in "$T"/home/vms/*/pid; do
+        [ -f "$pid_file" ] || continue
+        pid=$(<"$pid_file")
+        kill "$pid" 2>/dev/null || continue
+        for ((i = 0; i < 20; i++)); do
+            [ -d "/proc/$pid" ] || break
+            sleep 0.1
+        done
+    done
+}
+
+if [ $# -gt 0 ]; then
+    tests=("$@")
+else
+    mapfile -t tests < <(compgen -A function t_)
+fi
+
+failed=() skipped=0
+for t in "${tests[@]}"; do
+    T="$tmp/$t"
+    mkdir -p "$T/home"
+    # set -e stops a test at its first failed check. It must not run in
+    # an if or || context, where bash ignores it.
+    (
+        export HOME="$T/home"
+        set -e
+        global_config
+        "$t"
+    )
+    status=$?
+    stop_vms
+    case $status in
+        0) printf "ok   %s\n" "$t" ;;
+        77) printf "skip %s\n" "$t"; skipped=$((skipped + 1)) ;;
+        *) printf "FAIL %s\n" "$t"; failed+=("$t") ;;
+    esac
+done
+
+printf "\n%d tests, %d failed, %d skipped\n" "${#tests[@]}" "${#failed[@]}" "$skipped"
+[ ${#failed[@]} = 0 ]

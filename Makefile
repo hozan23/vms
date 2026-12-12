@@ -2,7 +2,7 @@ VMS_CMD = vms
 VMS_CMD_PATH = $(DESTDIR)$(PREFIX)/bin/$(VMS_CMD)
 VMS_BASH_FILE = $(VMS_CMD).sh
 
-.PHONY: all install uninstall
+.PHONY: all install uninstall test
 
 all: 
 
@@ -14,4 +14,5 @@ install: $(VMS_BASH_FILE)
 uninstall:
 	rm -f $(VMS_CMD_PATH)
 
-
+test:
+	tests/run
